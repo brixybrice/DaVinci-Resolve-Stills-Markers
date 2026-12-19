@@ -6,12 +6,14 @@
 
 Resolve Stills Markers Exporter is a DaVinci Resolve Workflow Integration plugin that allows you to:
 
-- Grab stills from timeline markers
+- Grab stills from timeline markers, clip markers, or both
 - Export stills to disk
 - Rename stills and gallery labels using clip metadata (Scene/Shot-Take Cam format)
 - Automatically create or reuse a gallery album named after the current timeline
 - Move timeline markers onto their corresponding clip (Media Pool item markers)
 - Restrict all operations to the timeline In/Out range
+- Export all marker colors or only the ones you pick, each into the sub folder of your choice
+- Limit all operations to one reel of the timeline (the current one, or any from the menu)
 - Apply customizable burn-ins via JSON layout
 - Apply cinematic blanking (aspect ratio mask: bars, frame, or both) — with None and Custom ratio options
 - Export marker-based EDL files
@@ -86,6 +88,48 @@ Windows:
 Launch from:
 
 Workspace → Workflow Integration
+
+---
+
+## Choosing What to Export
+
+### Reel
+
+The **Reel** menu limits the run to one reel of the timeline: the one under the playhead when the window opens (**Current**), or any other from the list. It can be combined with **Restrict to In/Out**. The choice is not saved: the window always opens on **All reels**.
+
+Reel names come from the clip's **Reel Number** metadata, otherwise from the roll in the clip name (`A207C001…` → `A207`), otherwise from **Reel Name**.
+
+### Marker colors and sub folders
+
+- **Any** exports every color into the main export folder.
+- Pick a color, then click **+** to add another one (**−** removes it). Only the listed colors are exported, and each line shows its number of stills.
+- **Sub folder** is free text. Leave it empty to use the main export folder, give two colors the same name to group them, or type `/` to nest folders (`QC/Focus`).
+- Colors and sub folder names are remembered for the next run.
+
+Example:
+
+| Color | Sub folder |
+|---|---|
+| Blue | *(empty)* |
+| Green | `Posters` |
+| Pink | `QC` |
+
+```
+MyTimeline/
+└── Stills_MyTimeline/
+    ├── MyTimeline_stillsMarkers.edl
+    ├── (Blue stills)
+    ├── Posters/
+    └── QC/
+```
+
+Each folder gets its own hidden metadata JSON files, so it can be opened on its own in Stills Manager. There is a single EDL, in the main export folder.
+
+### Export folder name
+
+**Create sub folder** can be followed by the timeline name with **Append timeline name**. **sep.** is the text placed between the two (`_` by default), spaces included. A `/` puts the timeline folder inside the sub folder.
+
+Exporting a single reel, an In/Out range or some of the colors into an existing export keeps the metadata of the stills already there.
 
 ---
 
@@ -331,7 +375,9 @@ Mask opacity is respected during export.
 - Metadata-driven renaming of stills, gallery labels, timeline markers, and clip markers
 - Gallery album auto-created (or reused) from the current timeline name
 - Move timeline markers to Media Pool clip markers
-- In/Out range protection: all operations restricted to the active timeline range
+- In/Out range and reel protection: markers outside the selection are kept as they are
+- Pick the marker colors to export, each with its own sub folder
+- Duplicate check: a still identical to the previous one is grabbed again, then reported if it stays identical
 - JSON-based burn-in layout
 - Custom template engine with mixed tokens and text
 - Automatic star for Good_Take
@@ -411,7 +457,8 @@ Shifts the crop window relative to the image centre (% of image dimensions), all
 - Resolve does not allow GUI locking during script execution. Opening modal windows or automatic backups during execution may cause failures.
 - Resolve supports a maximum of 3 Custom Text slots per burn-in preset. Elements that do not map to a Resolve native type count toward this limit.
 - Send to Resolve: Resolve must be restarted or the project re-opened to pick up the change.
-- `DeleteMarkersByColor` deletes all markers of a given color. When In/Out protection is active and a color has both in-range and out-of-range markers, the entire color is skipped to avoid touching out-of-range markers.
+- When a run is limited to an In/Out range or a reel, markers of a color that also exists outside are renamed or removed one at a time. If Resolve cannot delete a single marker, they are left as they are.
+- The window cannot grow while it is open: **+** and **−** close it and open it again with the same settings.
 - Gallery still labels may not contain `/` (filesystem restriction). The plugin automatically replaces `/` with `-` in exported labels while keeping `/` in timeline and clip marker names.
 
 ---

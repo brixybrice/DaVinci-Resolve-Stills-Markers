@@ -809,6 +809,50 @@ def collect_clip_markers(timeline, timeline_start):
     return result
 
 
+# ---------------------------------------------------------------------------
+# Limit to reel
+def clip_reel(item):
+    """Reel of a timeline clip: "Reel Number", else the roll read in the clip name (A207C001… → A207),
+    else "Reel Name". "" when there is none (generator, title…)."""
+    mpi = item.GetMediaPoolItem()
+    if not mpi:
+        return ""
+    reel = mpi.GetMetadata("Reel Number") or mpi.GetClipProperty("Reel Number")
+    if isinstance(reel, str) and reel.strip():
+        return reel.strip()
+    roll = re.match(r"([A-Za-z]_?\d{3,4})C\d{3}", str(item.GetName() or ""))
+    if roll:
+        return roll.group(1)
+    name = mpi.GetClipProperty("Reel Name")
+    return name.strip() if isinstance(name, str) else ""
+
+
+def collect_reel_ranges(timeline):
+    """[(start, end, reel)] of every clip, top video track first: the first match is the visible clip."""
+    ranges = []
+    for track in range(timeline.GetTrackCount("video"), 0, -1):
+        for item in timeline.GetItemListInTrack("video", track) or []:
+            reel = clip_reel(item)
+            if reel:
+                ranges.append((item.GetStart(), item.GetEnd(), reel))
+    return ranges
+
+
+def reel_at(reel_ranges, abs_frame):
+    return next((r for start, end, r in reel_ranges if start <= abs_frame < end), "")
+
+
+def list_reels(reel_ranges):
+    """Reel names without duplicates, in timeline order."""
+    return list(dict.fromkeys(r for _, _, r in sorted(reel_ranges, key=lambda x: x[0])))
+
+
+def delete_timeline_marker(timeline, frame):
+    """Delete one marker without touching the others of its color. False if Resolve cannot."""
+    fn = getattr(timeline, "DeleteMarkerAtFrame", None)
+    return bool(callable(fn) and fn(int(frame)))
+
+
 def get_timeline_project_resolution(project, timeline):
     return (
         int(timeline.GetSetting("timelineResolutionWidth")),
@@ -883,6 +927,9 @@ dict_settings = {
     "create_sub_folder": True,
     "sub_folder_name": "Stills",
     "sub_folder_append_timeline_name": False,
+    "sub_folder_separator": "_",
+    "marker_folder": "",   # sub folder of the color in "markers"
+    "extra_colors": [],    # [[color, sub folder], …] exported with it
     "open_gate_crop": False,
     "compress": False,
     "compress_mode": "none",
@@ -1804,17 +1851,21 @@ def _wait_for_playhead(timeline, tc, timeout=2.0, settle=0.3):
 
 
 def grab_still_checked(timeline, gallery, still_album, tc, prev_fp,
-                       retry_waits=(0.5, 1.0, 2.0), fingerprint=_still_fingerprint):
+                       retry_waits=(0.5, 1.5), fingerprint=_still_fingerprint, nudge_tc=None):
     """Grab a still at tc; if it matches the previous marker's still (viewer not refreshed yet),
-    delete it and grab again after a longer wait. Returns (still, fingerprint, still_suspect)."""
+    delete it and grab again after a longer wait. nudge_tc: neighbouring frame visited before each
+    retry, because going to the timecode the playhead is already on may not redraw the viewer.
+    Returns (still, fingerprint, still_suspect)."""
     _wait_for_playhead(timeline, tc)
     still, fp = None, None
     for attempt in range(len(retry_waits) + 1):
         if attempt:
             still_album.DeleteStills([still])
             print(f"[dupe_check] {tc}: still identical to previous marker, retry {attempt} in {retry_waits[attempt - 1]}s")
+            if nudge_tc and timeline.SetCurrentTimecode(nudge_tc):
+                _wait_for_playhead(timeline, nudge_tc)
             timeline.SetCurrentTimecode(tc)
-            time.sleep(retry_waits[attempt - 1])
+            _wait_for_playhead(timeline, tc, settle=retry_waits[attempt - 1])
         gallery.SetCurrentStillAlbum(still_album)
         still = timeline.GrabStill()
         if not still:
@@ -1948,27 +1999,64 @@ def extract_fields_at_playhead(timeline):
 
 # ---------------------------------------------------------------------------
 # Partial exports: keep the rest of the previous metadata JSON
-def carry_over_entries(existing, markers_by_frame, selected_color, keep_all=False):
+def carry_over_entries(existing, markers_by_frame, colors, keep_all=False):
     """
     Entries of a previous metadata JSON to keep when only part of the markers is exported.
     existing         : {str(abs_frame): meta_block} from the previous JSON
     markers_by_frame : {abs_frame: marker} currently in the timeline / on its clips
-    selected_color   : color being exported, or "Any"
-    keep_all         : In/Out update mode, keep every entry
+    colors           : colors being exported to this folder, empty = any
+    keep_all         : In/Out or single reel, keep every entry
 
-    Single color: entries of the other colors are kept, so exporting Blue then Red into the same
-    folder does not lose the Blue list. "marker_color" is refreshed from the current markers.
+    Entries of the other colors are kept, so exporting Blue then Red into the same folder does not
+    lose the Blue list. "marker_color" is refreshed from the current markers.
     """
     kept = {}
     for key, block in (existing or {}).items():
         marker = markers_by_frame.get(int(key))
         if not keep_all:
-            if selected_color == "Any" or not marker or marker.get("color") == selected_color:
+            if not colors or not marker or marker.get("color") in colors:
                 continue
         if marker and marker.get("color"):
             block["marker_color"] = marker["color"]
         kept[key] = block
     return kept
+
+
+def clean_sub_folder(name):
+    """Sub folder typed by the user, kept as is except what cannot be in a path. "/" makes nested folders."""
+    parts = (p.strip() for p in re.sub(r"[:\\\x00-\x1f]", "-", name or "").split("/"))
+    return "/".join(p for p in parts if p not in ("", ".", ".."))
+
+
+def chosen_colors(settings):
+    """{color: sub folder} to export, "" = the main folder. Empty dict = any color."""
+    if settings.get("markers", "Any") == "Any":
+        return {}
+    chosen, spelling = {}, {}
+    for color, name in [[settings["markers"], settings.get("marker_folder", "")], *settings.get("extra_colors", [])]:
+        name = clean_sub_folder(name)
+        # "QC" and "qc" are the same folder on macOS
+        chosen.setdefault(color, spelling.setdefault(name.casefold(), name))
+    return chosen
+
+
+def still_folder(output_path, color, colors):
+    """Folder of a still: the sub folder of its marker color (chosen_colors), else the export folder."""
+    sub = colors.get(color, "")
+    return os.path.join(output_path, *sub.split("/")) if output_path and sub else output_path
+
+
+def load_json_entries(folder, json_name):
+    """"markers_metadata" of the metadata JSON already in this folder ({} if none)."""
+    path = os.path.join(folder, json_name)
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f).get("markers_metadata") or {}
+    except Exception as e:
+        print(f"[json] Could not load existing JSON: {e}")
+        return {}
 
 
 # ---------------------------------------------------------------------------
@@ -2016,12 +2104,24 @@ def collect_full_metadata_at_playhead(timeline, timeline_abs_frame, frame_rate, 
     return data
 
 
+# The window cannot grow while open: "+" and "−" close it and open it again with one row more or less.
+window_state = {"count": 0, "reopen": False, "reel_index": 0}
+
+
 def create_window(marker_count_by_color, markers, still_album_name, timeline_settings):
-    winID = "com.blackmagicdesign.resolve.stills_marker"
+    winID = "com.blackmagicdesign.resolve.stills_marker" + (str(window_state["count"]) if window_state["count"] else "")
+    window_state["count"] += 1
+    window_state["reopen"] = False
     win_name = "Stills Marker"
 
     marker_source_combo_boxID = "MarkerSourceComboBox"
     marker_combo_boxID = "MarkersComboBox"
+    marker_count_labelID = marker_combo_boxID + "Count"
+    marker_folder_line_editID = "MarkerFolderLineEdit"
+    add_color_buttonID = "AddColorButton"
+    # One more row per extra color: (combo, sub folder, remove button) IDs
+    extra_rows = [(f"ExtraColorComboBox{i}", f"ExtraFolderLineEdit{i}", f"RemoveColorButton{i}")
+                  for i in range(len(settings["extra_colors"]))]
     info_labelID = "InfoLabel"
 
     export_check_boxID = "ExportCheckBox"
@@ -2034,6 +2134,7 @@ def create_window(marker_count_by_color, markers, still_album_name, timeline_set
     move_markers_to_timeline_check_boxID = "MoveMarkersToTimelineCheckBox"
 
     restrict_to_in_out_check_boxID = "RestrictToInOutCheckBox"
+    reel_combo_boxID = "ReelComboBox"
 
     rename_with_meta_check_boxID = "RenameWithMetaCheckBox"
     rename_format_combo_boxID = "RenameFormatComboBox"
@@ -2049,6 +2150,7 @@ def create_window(marker_count_by_color, markers, still_album_name, timeline_set
     create_sub_folder_check_boxID = "CreateSubFolderCheckBox"
     sub_folder_name_line_editID = "SubFolderNameLineEdit"
     sub_folder_timeline_check_boxID = "SubFolderTimelineCheckBox"
+    sub_folder_sep_line_editID = "SubFolderSeparatorLineEdit"
 
     resize_check_boxID = "ResizeCheckBox"
     resize_line_editID = "ResizeLineEdit"
@@ -2092,6 +2194,31 @@ def create_window(marker_count_by_color, markers, still_album_name, timeline_set
         exit()
 
     window_flags = {"Dialog": True}
+    win_size = [638, 567 + 28 * len(extra_rows)]
+
+    def color_row(comboID, countID, folderID, folder, buttonID, button, button_tip):
+        fixed = lambda w: {"MinimumSize": [w, 24], "MaximumSize": [w, 24]}
+        right = {"AlignRight": True, "AlignVCenter": True}
+        return ui.HGroup(
+            {"Weight": 0, "Spacing": 8},
+            [
+                ui.Label({"Weight": 0, "Alignment": right, "Text": "Color"}),
+                ui.ComboBox({"Weight": 0, "ID": comboID, **fixed(110)}),
+                ui.Label({"Weight": 0, "ID": countID, "Text": "", **fixed(70)}),
+                ui.Label({"Weight": 0, "Alignment": right, "Text": "Sub folder"}),
+                ui.LineEdit(
+                    {
+                        "Weight": 1,
+                        "ID": folderID,
+                        "Text": folder,
+                        "PlaceholderText": "main export folder",
+                        "ToolTip": "Sub folder for the stills of this color. Empty: main export folder",
+                    }
+                ),
+                ui.Button({"Weight": 0, "ID": buttonID, "Text": button, "ToolTip": button_tip,
+                           "AutoDefault": False, **fixed(28)}),
+            ],
+        )
 
     def hline(height=1, color="#444"):
         return ui.Label(
@@ -2110,11 +2237,11 @@ def create_window(marker_count_by_color, markers, still_album_name, timeline_set
             "WindowTitle": win_name,
             "WindowFlags": window_flags,
             "WindowModality": "ApplicationModal",
-            "FixedSize": [638, 535],
+            "FixedSize": win_size,
             "Events": {"Close": True, "KeyPress": True},
         },
         ui.VGroup(
-            {"MinimumSize": [638, 535], "MaximumSize": [638, 535], "Weight": 1},
+            {"MinimumSize": win_size, "MaximumSize": win_size, "Weight": 1},
             [
                 ui.HGroup({"Weight": 1, "Spacing": 0}, [
                     ui.HGap(14),
@@ -2124,22 +2251,17 @@ def create_window(marker_count_by_color, markers, still_album_name, timeline_set
                         ui.HGroup(
                             {"Weight": 0, "Spacing": 8},
                             [
-                                ui.ComboBox({"Weight": 1, "ID": marker_source_combo_boxID}),
+                                ui.ComboBox({"Weight": 0, "ID": marker_source_combo_boxID,
+                                             "MinimumSize": [190, 24], "MaximumSize": [190, 24]}),
                                 ui.Label(
                                     {
                                         "Weight": 0,
                                         "Alignment": {"AlignRight": True, "AlignVCenter": True},
-                                        "Text": "Color",
+                                        "Text": "Reel",
                                     }
                                 ),
-                                ui.ComboBox(
-                                    {
-                                        "Weight": 0,
-                                        "ID": marker_combo_boxID,
-                                        "MinimumSize": [80, 0],
-                                        "MaximumSize": [80, 16777215],
-                                    }
-                                ),
+                                ui.ComboBox({"Weight": 1, "ID": reel_combo_boxID,
+                                             "MinimumSize": [0, 24], "MaximumSize": [16777215, 24]}),
                                 ui.Label(
                                     {
                                         "Weight": 0,
@@ -2160,12 +2282,12 @@ def create_window(marker_count_by_color, markers, still_album_name, timeline_set
                                 ),
                             ],
                         ),
-                        ui.HGroup(
-                            {"Weight": 0, "Spacing": 4},
-                            [
-                                ui.Label({"Weight": 1, "ID": info_labelID}),
-                            ],
-                        ),
+                        # ── Colors, each with its count and its own sub folder ───
+                        color_row(marker_combo_boxID, marker_count_labelID, marker_folder_line_editID, settings["marker_folder"],
+                                  add_color_buttonID, "+", "Export one more color"),
+                        *[color_row(_combo, _combo + "Count", _edit, _extra[1], _remove, "−", "Remove this color")
+                          for (_combo, _edit, _remove), _extra in zip(extra_rows, settings["extra_colors"])],
+                        ui.Label({"Weight": 0, "ID": info_labelID}),
                         ui.VGap(1),
                         hline(1),
                         # ── Rename ───────────────────────────────────────────────
@@ -2345,63 +2467,64 @@ def create_window(marker_count_by_color, markers, still_album_name, timeline_set
                                         ),
                                     ],
                                 ),
-                                # Create folder options: sub folder column so "Append" lines up under "Create sub folder"
+                                ui.CheckBox(
+                                    {
+                                        "Weight": 0,
+                                        "ID": create_timeline_folder_check_boxID,
+                                        "Text": "Create Folder with timeline name",
+                                        "Checked": settings["create_export_folder_timeline_name"],
+                                        "Events": {"Toggled": True},
+                                    }
+                                ),
                                 ui.HGroup(
-                                    {"Weight": 0, "Spacing": 10},
+                                    {"Weight": 0, "Spacing": 6},
                                     [
-                                        ui.VGroup(
-                                            {"Weight": 0},
-                                            [
-                                                ui.CheckBox(
-                                                    {
-                                                        "Weight": 0,
-                                                        "ID": create_timeline_folder_check_boxID,
-                                                        "Text": "Create Folder with timeline name",
-                                                        "Checked": settings["create_export_folder_timeline_name"],
-                                                        "Events": {"Toggled": True},
-                                                    }
-                                                ),
-                                                ui.VGap(),
-                                            ],
+                                        ui.CheckBox(
+                                            {
+                                                "Weight": 0,
+                                                "ID": create_sub_folder_check_boxID,
+                                                "Text": "Create sub folder:",
+                                                "Checked": settings["create_sub_folder"],
+                                                "Events": {"Toggled": True},
+                                            }
                                         ),
-                                        ui.HGap(60),
-                                        ui.VGroup(
-                                            {"Weight": 0, "Spacing": 4},
-                                            [
-                                                ui.HGroup(
-                                                    {"Weight": 0, "Spacing": 10},
-                                                    [
-                                                        ui.CheckBox(
-                                                            {
-                                                                "Weight": 0,
-                                                                "ID": create_sub_folder_check_boxID,
-                                                                "Text": "Create sub folder:",
-                                                                "Checked": settings["create_sub_folder"],
-                                                                "Events": {"Toggled": True},
-                                                            }
-                                                        ),
-                                                        ui.LineEdit(
-                                                            {
-                                                                "Weight": 0,
-                                                                "ID": sub_folder_name_line_editID,
-                                                                "Text": settings["sub_folder_name"],
-                                                                "MinimumSize": [100, 0],
-                                                                "MaximumSize": [120, 16777215],
-                                                            }
-                                                        ),
-                                                    ],
-                                                ),
-                                                ui.CheckBox(
-                                                    {
-                                                        "Weight": 0,
-                                                        "ID": sub_folder_timeline_check_boxID,
-                                                        "Text": "Append _timeline name to sub folder",
-                                                        "Checked": settings["sub_folder_append_timeline_name"],
-                                                        "Events": {"Toggled": True},
-                                                    }
-                                                ),
-                                            ],
+                                        ui.LineEdit(
+                                            {
+                                                "Weight": 1,
+                                                "ID": sub_folder_name_line_editID,
+                                                "Text": settings["sub_folder_name"],
+                                            }
                                         ),
+                                        ui.CheckBox(
+                                            {
+                                                "Weight": 0,
+                                                "ID": sub_folder_timeline_check_boxID,
+                                                "Text": "Append timeline name",
+                                                "Checked": settings["sub_folder_append_timeline_name"],
+                                                "Events": {"Toggled": True},
+                                            }
+                                        ),
+                                        ui.Label(
+                                            {
+                                                "Weight": 0,
+                                                "Alignment": {"AlignRight": True, "AlignVCenter": True},
+                                                "Text": "sep.",
+                                            }
+                                        ),
+                                        ui.LineEdit(
+                                            {
+                                                "Weight": 0,
+                                                "ID": sub_folder_sep_line_editID,
+                                                "Text": settings["sub_folder_separator"],
+                                                "ToolTip": "Between the sub folder and the timeline name",
+                                                "Alignment": {"AlignHCenter": True},
+                                                "MinimumSize": [30, 0],
+                                                "MaximumSize": [30, 16777215],
+                                            }
+                                        ),
+                                        # A LineEdit with Weight 0 only gets 17 px in the layout, whatever its
+                                        # MinimumSize: the gap makes room for the rest (17 + 6 + 7 = 30)
+                                        ui.HGap(7),
                                     ],
                                 ),
                                 # Replace Stills + Resize + Remove DRX
@@ -2553,17 +2676,20 @@ def create_window(marker_count_by_color, markers, still_album_name, timeline_set
 
     window_items = main_window.GetItems()
 
+    # (label, reel) of the reel menu. "" = all reels
+    _reels = list_reels(reel_ranges)
+    _reel_choices = [("All reels", "")]
+    if current_reel:
+        _reel_choices.append((f"Current: {current_reel}", current_reel))
+    _reel_choices += [(r, r) for r in _reels]
+
+    def selected_reel():
+        i = window_items[reel_combo_boxID].CurrentIndex
+        return _reel_choices[i][1] if 0 <= i < len(_reel_choices) else ""
+
     def update_controls():
         _source  = _MARKER_SOURCE_MAP.get(window_items[marker_source_combo_boxID].CurrentText, "timeline")
-        _restrict = settings["restrict_to_in_out"]
-        if _source == "clip":
-            marker_src = clip_markers if not _restrict else clip_markers_in_out
-        elif _source == "both":
-            _tl = markers if not _restrict else markers_in_out
-            _cl = clip_markers if not _restrict else clip_markers_in_out
-            marker_src = {**_cl, **_tl}  # timeline markers take priority on frame conflicts
-        else:
-            marker_src = markers if not _restrict else markers_in_out
+        marker_src = select_markers(_source, settings["restrict_to_in_out"], selected_reel())
         marker_count_by_color_local = markers_dict["get_marker_count_by_color"](marker_src)
 
         _skip_on = window_items[skip_grab_check_boxID].Checked
@@ -2591,6 +2717,8 @@ def create_window(marker_count_by_color, markers, still_album_name, timeline_set
         window_items[create_sub_folder_check_boxID].Enabled = folder_opts_on
         window_items[sub_folder_name_line_editID].Enabled = window_items[create_sub_folder_check_boxID].Checked
         window_items[sub_folder_timeline_check_boxID].Enabled = window_items[create_sub_folder_check_boxID].Checked
+        window_items[sub_folder_sep_line_editID].Enabled = (window_items[create_sub_folder_check_boxID].Checked
+                                                            and window_items[sub_folder_timeline_check_boxID].Checked)
 
         resize_on = window_items[resize_check_boxID].Checked
         window_items[resize_check_boxID].Enabled = export_on
@@ -2624,14 +2752,32 @@ def create_window(marker_count_by_color, markers, still_album_name, timeline_set
 
         window_items[rename_sep_line_editID].Enabled = rename_on and window_items[rename_fallback_check_boxID].Checked
 
-        marker_count = marker_count_by_color_local.get(window_items[marker_combo_boxID].CurrentText)
-        if marker_count is not None and marker_count > 0:
+        _any = window_items[marker_combo_boxID].CurrentText == "Any"
+        for _combo, _edit, _ in extra_rows:
+            window_items[_combo].Enabled = not _any
+            window_items[_edit].Enabled = export_on and not _any
+        window_items[marker_folder_line_editID].Enabled = export_on and not _any
+        window_items[add_color_buttonID].Enabled = not _any and len(extra_rows) + 1 < len(markers_dict["colors"])
+
+        for _combo in [marker_combo_boxID, *(row[0] for row in extra_rows)]:
+            _n = marker_count_by_color_local.get(window_items[_combo].CurrentText, 0)
+            window_items[_combo + "Count"].Text = \
+                "" if _any and _combo != marker_combo_boxID else f"{_n} still{'' if _n == 1 else 's'}"
+
+        _picked = [window_items[marker_combo_boxID].CurrentText]
+        if not _any:
+            _picked += [window_items[_combo].CurrentText for _combo, _, _ in extra_rows]
+        _twice = next((c for c in _picked if _picked.count(c) > 1), None)
+        marker_count = sum(marker_count_by_color_local.get(c, 0) for c in _picked)
+        if _twice:
+            window_items[info_labelID].Text = f"{_twice} is selected twice"
+            start_button_enabled = False
+        elif marker_count > 0:
             marker_plural = "" if marker_count == 1 else "s"
             window_items[
                 info_labelID].Text = f'{marker_count} still{marker_plural} will be grabbed to the "{still_album_name}" album'
         else:
-            marker_color = "" if window_items[marker_combo_boxID].CurrentText == "Any" else window_items[
-                                                                                                marker_combo_boxID].CurrentText.lower() + " "
+            marker_color = "" if _any else ", ".join(_picked).lower() + " "
             window_items[info_labelID].Text = f"No {marker_color}markers found, no stills will be grabbed"
             start_button_enabled = False
 
@@ -2648,6 +2794,14 @@ def create_window(marker_count_by_color, markers, still_album_name, timeline_set
         window_items[marker_combo_boxID].AddItems(markers_dict["colors"])
         window_items[marker_combo_boxID].InsertSeparator(1)
         window_items[marker_combo_boxID].CurrentText = settings["markers"]
+        for (_combo, _, _), (_color, _) in zip(extra_rows, settings["extra_colors"]):
+            window_items[_combo].AddItems(markers_dict["colors"])
+            window_items[_combo].CurrentText = _color
+
+        for label, _ in _reel_choices:
+            window_items[reel_combo_boxID].AddItem(label)
+        window_items[reel_combo_boxID].CurrentIndex = window_state["reel_index"]
+        window_items[reel_combo_boxID].Enabled = len(_reel_choices) > 1
 
         for fmt in stills["formats"]["sort_order"]:
             window_items[format_combo_boxID].AddItem(stills["formats"][fmt])
@@ -2696,11 +2850,14 @@ def create_window(marker_count_by_color, markers, still_album_name, timeline_set
     def OnCancelButtonClicked(ev):
         dispatcher.ExitLoop(False)
 
-    def OnStartButtonClicked(ev):
+    def read_settings():
         settings["marker_source"] = _MARKER_SOURCE_MAP.get(
             window_items[marker_source_combo_boxID].CurrentText, "timeline"
         )
         settings["markers"] = window_items[marker_combo_boxID].CurrentText
+        settings["marker_folder"] = window_items[marker_folder_line_editID].Text
+        settings["extra_colors"] = [[window_items[_combo].CurrentText, window_items[_edit].Text]
+                                    for _combo, _edit, _ in extra_rows]
         settings["export"] = window_items[export_check_boxID].Checked
         settings["export_to"] = window_items[export_to_line_editID].Text
         settings["format"] = stills["formats"]["sort_order"][window_items[format_combo_boxID].CurrentIndex]
@@ -2722,6 +2879,7 @@ def create_window(marker_count_by_color, markers, still_album_name, timeline_set
         settings["create_sub_folder"] = window_items[create_sub_folder_check_boxID].Checked
         settings["sub_folder_name"] = window_items[sub_folder_name_line_editID].Text
         settings["sub_folder_append_timeline_name"] = window_items[sub_folder_timeline_check_boxID].Checked
+        settings["sub_folder_separator"] = window_items[sub_folder_sep_line_editID].Text
 
         settings["resize_stills"] = window_items[resize_check_boxID].Checked
         settings["resize_percentage"] = window_items[resize_line_editID].Text
@@ -2737,7 +2895,45 @@ def create_window(marker_count_by_color, markers, still_album_name, timeline_set
         settings["skip_grab"] = window_items[skip_grab_check_boxID].Checked
         settings["use_active_gallery_album"] = window_items[use_active_gallery_album_check_boxID].Checked
 
+    def reopen():
+        window_state["reel_index"] = window_items[reel_combo_boxID].CurrentIndex
+        window_state["reopen"] = True
+        dispatcher.ExitLoop(False)
+
+    def OnAddColorButtonClicked(ev):
+        read_settings()
+        # Next color: one that has markers if possible
+        _used = {settings["markers"], *(c for c, _ in settings["extra_colors"])}
+        _free = [c for c in markers_dict["colors"] if c not in _used]
+        _counts = markers_dict["get_marker_count_by_color"](
+            select_markers(settings["marker_source"], settings["restrict_to_in_out"], selected_reel()))
+        _color = next((c for c in _free if _counts.get(c)), _free[0])
+        settings["extra_colors"].append([_color, _color])  # its name, until the user types another one
+        reopen()
+
+    def on_remove_color(index):
+        def handler(ev):
+            read_settings()
+            del settings["extra_colors"][index]
+            reopen()
+        return handler
+
+    def on_extra_color_changed(index):
+        comboID, folderID, _ = extra_rows[index]
+        last = [window_items[comboID].CurrentText]
+
+        def handler(ev):
+            color = window_items[comboID].CurrentText
+            if window_items[folderID].Text == last[0]:  # still the proposed name: follow the color
+                window_items[folderID].Text = color
+            last[0] = color
+            update_controls()
+        return handler
+
+    def OnStartButtonClicked(ev):
+        read_settings()
         save_settings_to_json(settings)
+        settings["limit_to_reel"] = selected_reel()  # this run only: never saved
         dispatcher.ExitLoop(True)
 
     def OnWindowKeyPress(ev):
@@ -2753,8 +2949,13 @@ def create_window(marker_count_by_color, markers, still_album_name, timeline_set
 
     main_window.On[marker_source_combo_boxID].CurrentIndexChanged = OnGenericToggled
     main_window.On[marker_combo_boxID].CurrentIndexChanged = OnMarkersComboBoxCurrentIndexChanged
+    main_window.On[add_color_buttonID].Clicked = OnAddColorButtonClicked
+    for _i, (_combo, _, _remove) in enumerate(extra_rows):
+        main_window.On[_combo].CurrentIndexChanged = on_extra_color_changed(_i)
+        main_window.On[_remove].Clicked = on_remove_color(_i)
     main_window.On[export_check_boxID].Toggled = OnGenericToggled
     main_window.On[restrict_to_in_out_check_boxID].Toggled = OnRestrictToInOutCheckBoxToggled
+    main_window.On[reel_combo_boxID].CurrentIndexChanged = OnGenericToggled
 
     main_window.On[rename_with_meta_check_boxID].Toggled = OnGenericToggled
     main_window.On[rename_fallback_check_boxID].Toggled = OnGenericToggled
@@ -2851,6 +3052,25 @@ markers_in_out = {k: v for k, v in markers.items()
 clip_markers_in_out = {k: v for k, v in clip_markers.items()
                        if markIn_frame <= (timeline_start + k) <= markOut_frame}
 
+reel_ranges = collect_reel_ranges(timeline)
+try:
+    current_reel = reel_at(reel_ranges, frame_from_timecode(timeline.GetCurrentTimecode(), frame_rate, drop_frame))
+except Exception as e:  # no playhead position (Media page…): the menu only lists the reels
+    print(f"[reel] no current reel: {e}")
+    current_reel = ""
+print(f"[reel] timeline: {', '.join(list_reels(reel_ranges)) or 'none'} | current: {current_reel or 'none'}")
+
+
+def select_markers(source, in_out, reel):
+    """Markers to process: source ("timeline" | "clip" | "both"), In/Out range and reel ("" = all)."""
+    tl = markers_in_out if in_out else markers
+    cl = clip_markers_in_out if in_out else clip_markers
+    found = cl if source == "clip" else {**cl, **tl} if source == "both" else tl  # timeline markers win
+    if reel:
+        found = {k: v for k, v in found.items() if reel_at(reel_ranges, timeline_start + k) == reel}
+    return found
+
+
 _out_tl  = len(markers) - len(markers_in_out)
 _out_cl  = len(clip_markers) - len(clip_markers_in_out)
 print(f"Timeline markers: {len(markers)} total, {_out_tl} outside In/Out")
@@ -2858,13 +3078,24 @@ print(f"Clip markers:     {len(clip_markers)} total, {_out_cl} outside In/Out")
 
 marker_count_by_color = markers_dict["get_marker_count_by_color"](
     markers if not settings["restrict_to_in_out"] else markers_in_out)
-window = create_window(marker_count_by_color, markers, still_album_name, timeline_settings)
-window.Show()
-grab_stills = dispatcher.RunLoop()
-window.Hide()
+while True:
+    window = create_window(marker_count_by_color, markers, still_album_name, timeline_settings)
+    window.Show()
+    grab_stills = dispatcher.RunLoop()
+    window.Hide()
+    if not window_state["reopen"]:
+        break
 print("launching script main loop and grab_stills is ", grab_stills)
 
+color_folders = chosen_colors(settings)  # {color: sub folder}, empty = any color
+limit_reel = settings.get("limit_to_reel", "")
+if limit_reel:
+    print(f"[reel] limited to {limit_reel}")
+# Part of the timeline only: what is outside keeps its markers and its JSON entries
+partial_run = bool(settings.get("restrict_to_in_out", False) or limit_reel)
+
 output_path = None  # set here so it survives across both if grab_stills: blocks
+_grab_times = []  # seconds per grab, duplicate check included
 _possible_dupes = []  # timecodes whose still still matched the previous one after all retries
 
 if grab_stills:
@@ -2907,17 +3138,9 @@ if grab_stills:
     else:
         initial_state = None
 
-    # Build markers source after UI (respects marker_source + restrict_to_in_out)
-    _src     = settings.get("marker_source", "timeline")
-    _restrict = settings.get("restrict_to_in_out", False)
-    if _src == "clip":
-        markers_src = clip_markers if not _restrict else clip_markers_in_out
-    elif _src == "both":
-        _tl = markers if not _restrict else markers_in_out
-        _cl = clip_markers if not _restrict else clip_markers_in_out
-        markers_src = {**_cl, **_tl}  # timeline markers take priority on frame conflicts
-    else:
-        markers_src = markers if not _restrict else markers_in_out
+    # Build markers source after UI (marker_source + restrict_to_in_out + limit_to_reel)
+    _src = settings.get("marker_source", "timeline")
+    markers_src = select_markers(_src, settings.get("restrict_to_in_out", False), limit_reel)
     marker_frames = sorted(markers_src.keys())
 
     # Timeline resolution override (only makes sense for disk export)
@@ -2949,11 +3172,14 @@ if grab_stills:
 
         # Sub folder
         if settings.get("create_sub_folder", False):
-            subfolder_name = settings.get("sub_folder_name", "").strip()
+            subfolder_name = settings.get("sub_folder_name", "").strip().replace(" ", "_")
             if settings.get("sub_folder_append_timeline_name", False):
-                subfolder_name = "_".join(p for p in (subfolder_name, timeline.GetName().strip()) if p)
+                _tl_part = timeline.GetName().strip().replace("/", "-").replace(" ", "_")
+                # The separator is used as typed, spaces included
+                subfolder_name = settings["sub_folder_separator"].join(p for p in (subfolder_name, _tl_part) if p)
+            subfolder_name = clean_sub_folder(subfolder_name)
             if subfolder_name:
-                output_path = os.path.join(output_path, subfolder_name.replace(" ", "_"))
+                output_path = os.path.join(output_path, subfolder_name)
 
         os.makedirs(output_path, exist_ok=True)
 
@@ -2971,15 +3197,8 @@ if grab_stills:
     _edl_path    = None
     if settings.get("export_edl_markers", False):
 
-        selected_color = settings.get("markers", "Any")
-
-        if selected_color == "Any":
-            _edl_markers = markers_src
-        else:
-            _edl_markers = {
-                fr: m for fr, m in markers_src.items()
-                if m and m.get("color") == selected_color
-            }
+        _edl_markers = {fr: m for fr, m in markers_src.items()
+                        if m and (not color_folders or m.get("color") in color_folders)}
 
         edl_filename = f"{timeline.GetName()}_stillsMarkers.edl".replace(" ", "_")
         _edl_path = os.path.join(
@@ -3014,7 +3233,7 @@ if grab_stills:
     total_markers = len([
         mf for mf in marker_frames
         if markers_src.get(mf)
-           and (settings["markers"] == "Any" or settings["markers"] == markers_src.get(mf)["color"])
+           and (not color_folders or markers_src.get(mf)["color"] in color_folders)
     ])
     processed_count = 0
     all_exported_files = []
@@ -3043,29 +3262,24 @@ if grab_stills:
         print(f"OGC/NR: orientation={_frameline_orientation}, "
               f"preset={_ogc_preset} ({_ogc_nw}x{_ogc_nh}), safety={_ogc_safety}%")
 
-    # --- Pre-load existing JSON: partial exports (In/Out, single color) merge instead of overwrite ---
-    _existing_entries = {}
-    if output_path and os.path.isdir(output_path):
-        _existing_json_path = os.path.join(
-            output_path,
-            f".{timeline.GetName()}_stills_metadata.json".replace(" ", "_")
-        )
-        if os.path.isfile(_existing_json_path):
-            try:
-                with open(_existing_json_path, "r", encoding="utf-8") as _ejf:
-                    _existing_json = json.load(_ejf)
-                _existing_entries = _existing_json.get("markers_metadata") or {}
-                _all_markers = {**clip_markers, **markers}
-                metadata_by_frame.update(carry_over_entries(
-                    _existing_entries,
-                    {timeline_start + _f: _m for _f, _m in _all_markers.items()},
-                    settings.get("markers", "Any"),
-                    keep_all=settings.get("restrict_to_in_out", False),
-                ))
-                print(f"[json] Kept {len(metadata_by_frame)} existing entries from JSON")
-            except Exception as _e:
-                print(f"[json] Could not load existing JSON: {_e}")
-    _carried_frames = set(metadata_by_frame)
+    # --- Pre-load existing JSON: partial exports (In/Out, reel, single color) merge instead of overwrite ---
+    # One metadata JSON per still folder: the export folder, or the sub folders of the chosen colors
+    _sub_folders = color_folders if settings.get("export", False) else {}
+    _json_name = f".{timeline.GetName()}_stills_metadata.json".replace(" ", "_")
+    _folder_colors = {}  # folder -> colors exported to it, empty = any
+    if output_path:
+        _found = {m["color"] for m in markers_src.values()}
+        for _c in (c for c in color_folders if c in _found):
+            _folder_colors.setdefault(still_folder(output_path, _c, _sub_folders), set()).add(_c)
+        if not _folder_colors:
+            _folder_colors = {output_path: set()}
+    _still_folders = sorted(_folder_colors)
+    _existing_entries = {d: load_json_entries(d, _json_name) for d in _still_folders}
+    _markers_now = {timeline_start + _f: _m for _f, _m in {**clip_markers, **markers}.items()}
+    _carried = {d: carry_over_entries(entries, _markers_now, _folder_colors[d], keep_all=partial_run)
+                for d, entries in _existing_entries.items()}
+    print(f"[json] Kept {sum(map(len, _carried.values()))} existing entries from JSON")
+    _frame_folder = {}  # str(abs frame) -> folder of its still
 
     # Skip-grab: build clip-map once — marker→clip lookup without any timeline navigation
     _clip_ranges = None
@@ -3083,7 +3297,7 @@ if grab_stills:
         marker = markers_src.get(marker_frame)
         if not marker:
             continue
-        if not (settings["markers"] == "Any" or settings["markers"] == marker["color"]):
+        if color_folders and marker["color"] not in color_folders:
             continue
 
         marker_offset_frame = timeline_start + marker_frame
@@ -3107,7 +3321,12 @@ if grab_stills:
             assert timeline.SetCurrentTimecode(tc), f"Couldn't navigate to marker at {tc}"
             # Re-select album before each grab (inside grab_still_checked) — page changes can reset
             # Resolve's active gallery album, causing GrabStill to deposit into the wrong album.
-            grabbed, _prev_fp, _suspect = grab_still_checked(timeline, gallery, still_album, tc, _prev_fp)
+            _nudge_tc = timecode_from_frame(
+                marker_offset_frame + (-1 if marker_frame > 0 else 1), frame_rate, drop_frame)
+            _t0 = time.time()
+            grabbed, _prev_fp, _suspect = grab_still_checked(
+                timeline, gallery, still_album, tc, _prev_fp, nudge_tc=_nudge_tc)
+            _grab_times.append(time.time() - _t0)
             if _suspect:
                 _possible_dupes.append(tc)
             if not grabbed:
@@ -3124,12 +3343,13 @@ if grab_stills:
 
         # In/Out update mode: carry over existing exported_filename as starting value
         # (skip_grab block and normal export can still override with a fresher value)
-        _prev_filename = metadata_by_frame.get(str(marker_offset_frame), {}).get("exported_filename") \
-            if settings.get("restrict_to_in_out", False) else None
+        _still_dir = still_folder(output_path, marker.get("color"), _sub_folders)
+        _frame_folder[str(marker_offset_frame)] = _still_dir
+        _prev_filename = _carried.get(_still_dir, {}).get(str(marker_offset_frame), {}).get("exported_filename") \
+            if partial_run else None
         meta_block["exported_filename"] = _prev_filename
         meta_block["marker_color"] = marker.get("color", "")
         metadata_by_frame[str(marker_offset_frame)] = meta_block
-        _carried_frames.discard(str(marker_offset_frame))
 
         # When skip_grab is active, build expected filename (no file existence required — offline-safe)
         if _skip_grab:
@@ -3166,18 +3386,18 @@ if grab_stills:
                 _sk_stem = f"{_sk_cn}_{_sk_fr}".strip("_") or None
             # A still already recorded for this marker and present on disk beats the expected name
             # (the expected name is the same for every marker of a clip, without the _1, _2… suffix)
-            _sk_prev = _existing_entries.get(str(marker_offset_frame)) or {}
+            _sk_prev = _existing_entries.get(_still_dir, {}).get(str(marker_offset_frame)) or {}
             _sk_prev_name = _sk_prev.get("exported_filename")
             if _sk_prev_name and _sk_prev.get("clip_name") == meta_block.get("clip_name") \
-                    and output_path and os.path.isfile(os.path.join(output_path, _sk_prev_name)):
+                    and _still_dir and os.path.isfile(os.path.join(_still_dir, _sk_prev_name)):
                 _sk_stem, _sk_dot_ext = os.path.splitext(_sk_prev_name)
                 _sk_ext = _sk_dot_ext.lstrip(".")
             # Write expected filename unconditionally — file existence check only for all_exported_files
             if _sk_stem:
                 _sk_filename = _sk_stem + "." + _sk_ext
                 meta_block["exported_filename"] = _sk_filename
-                if output_path and os.path.isdir(output_path):
-                    _sk_candidate = os.path.join(output_path, _sk_filename)
+                if _still_dir and os.path.isdir(_still_dir):
+                    _sk_candidate = os.path.join(_still_dir, _sk_filename)
                     if os.path.exists(_sk_candidate):
                         all_exported_files.append(_sk_candidate)
                         print(f"[skip_grab] Relinked still: {_sk_filename}")
@@ -3322,13 +3542,14 @@ if grab_stills:
         # -------------------------------------------------
         if not _skip_grab and settings.get("export", False):
             prefix = ""
+            os.makedirs(_still_dir, exist_ok=True)
             reselect_album(still_album, gallery)
             _album_stills_now = still_album.GetStills() or []
             print(f"[export_debug] album has {len(_album_stills_now)} stills, grabbed in album={grabbed in _album_stills_now}")
             ok, new_files = export_stills_and_get_new_files(
                 still_album=still_album,
                 stills_list=[grabbed],
-                output_path=output_path,
+                output_path=_still_dir,
                 prefix=prefix,
                 resolve_fmt=settings["format"],
                 ext=settings["format"],
@@ -3413,14 +3634,13 @@ _processed_frames = set(markers_src.keys()) if grab_stills else set()
 # --- TIMELINE MARKER RENAMES (post-grab, requires Edit page) ---
 # DeleteMarkerAtFrameNum is unavailable in some Resolve versions.
 # Strategy: group renames by color → DeleteMarkersByColor → re-add all markers of that color.
-# When restrict_to_in_out is on and a color has out-of-range markers, we cannot delete+re-add
-# without touching them, so we skip that color entirely (leave all markers of that color as-is).
+# On a partial run (In/Out, reel), a color that also has markers outside is renamed one marker at a
+# time, so the others are never touched (skipped if Resolve cannot delete a single marker).
 if _pending_marker_renames:
     _rename_src = settings.get("marker_source", "timeline")
     change_page("edit")
     _rename_map     = {_rmf: (_rmc, _rmn, _rmno, _rmd, _rmx) for _rmf, _rmc, _rmn, _rmno, _rmd, _rmx in _pending_marker_renames}
     _colors_to_redo = {_rmc for _, _rmc, _, _, _, _ in _pending_marker_renames}
-    _restrict       = settings.get("restrict_to_in_out", False)
 
     # ── Timeline markers rename ───────────────────────────────────────────────
     if _rename_src in ("timeline", "both"):
@@ -3428,9 +3648,18 @@ if _pending_marker_renames:
         for _color in _colors_to_redo:
             _all_of_color_r = [fr for fr, info in _current_markers.items() if info.get("color") == _color]
             _out_of_range_r = [fr for fr in _all_of_color_r if fr not in _processed_frames]
-            if _restrict and _out_of_range_r:
-                print(f"[rename_markers] skipping color '{_color}' "
-                      f"({len(_out_of_range_r)} out-of-range marker(s) would be touched)")
+            if partial_run and _out_of_range_r:
+                for _fr in sorted(set(_all_of_color_r) & set(_rename_map) & _processed_frames):
+                    if not delete_timeline_marker(timeline, _fr):
+                        print(f"[rename_markers] cannot rename the marker at frame {_fr} alone — left as is")
+                        continue
+                    _, _new_name, _note, _dur, _cdata = _rename_map[_fr]
+                    ok = timeline.AddMarker(int(_fr), _color, _new_name, _note, int(_dur), _cdata)
+                    if not ok:  # never lose a marker: put the original back
+                        _info = _current_markers[_fr]
+                        timeline.AddMarker(int(_fr), _color, _info.get("name", ""), _info.get("note", ""),
+                                           int(_info.get("duration", 1)), _info.get("customData", ""))
+                    print(f"Marker renamed → '{_new_name}' at frame {_fr} (ok={ok})")
                 continue
             _to_readd = [(fr, info) for fr, info in _current_markers.items() if info.get("color") == _color]
             timeline.DeleteMarkersByColor(_color)
@@ -3500,19 +3729,19 @@ if _pending_clip_markers:
             print(f"Could not add clip marker '{_cmi_nm}': {e}")
     # Remove timeline markers that were SUCCESSFULLY moved (clip marker ok=True).
     # Only delete a color's timeline markers if every marker of that color is in-range
-    # (restrict_to_in_out guard: can't use DeleteMarkersByColor without touching out-of-range).
+    # (partial run guard: can't use DeleteMarkersByColor without touching out-of-range).
     _clip_move_tl_frames = _successful_tl_frames  # only frames where clip marker was added
     _clip_move_colors    = {t[2] for t in _pending_clip_markers if t[7] in _successful_tl_frames}
     _current_tl_markers  = timeline.GetMarkers() or {}
-    _restrict            = settings.get("restrict_to_in_out", False)
     for _cmc in _clip_move_colors:
         _all_of_color = [fr for fr, info in _current_tl_markers.items()
                          if info.get("color") == _cmc]
         _out_of_range = [fr for fr in _all_of_color if fr not in _clip_move_tl_frames]
-        if _restrict and _out_of_range:
-            # Can't safely delete without touching out-of-range markers → skip
-            print(f"[move_to_clips] skipping timeline cleanup for color '{_cmc}' "
-                  f"({len(_out_of_range)} out-of-range marker(s) present — would be touched by DeleteMarkersByColor)")
+        if partial_run and _out_of_range:
+            # Markers of this color outside the range: delete the moved ones one by one
+            for _fr in set(_all_of_color) & _clip_move_tl_frames:
+                if not delete_timeline_marker(timeline, _fr):
+                    print(f"[move_to_clips] timeline marker at frame {_fr} could not be removed alone — left in place")
             continue
         # Safe to delete: either restrict is off, or every marker of this color is in-range
         timeline.DeleteMarkersByColor(_cmc)
@@ -3558,7 +3787,8 @@ if settings.get("move_markers_to_timeline", False) and _mtt_src != "timeline":
             for _mtt_clip_fr, _mtt_info in _mtt_clip_markers.items():
                 _mtt_tl_fr  = int(_mtt_clip_fr) + _mtt_item_start - _mtt_tl_start
                 _mtt_abs_fr = _mtt_tl_start + _mtt_tl_fr
-                if _restrict_mtt and not (_tl_in_fr <= _mtt_abs_fr <= _tl_out_fr):
+                if (_restrict_mtt and not (_tl_in_fr <= _mtt_abs_fr <= _tl_out_fr)) \
+                        or (limit_reel and reel_at(reel_ranges, _mtt_abs_fr) != limit_reel):
                     _mtt_to_keep[_mtt_clip_fr] = _mtt_info
                     _skipped_count += 1
                 else:
@@ -3623,21 +3853,20 @@ if settings.get("export_edl_markers", False) and _edl_markers is not None and _e
         metadata_by_frame=metadata_by_frame,
     )
 
-# --- WRITE FULL METADATA JSON (post-grab, complete data) ---
+# --- WRITE FULL METADATA JSON (post-grab, complete data), one per still folder ---
 if grab_stills and output_path:
     try:
-        # A kept entry whose still was just overwritten ("replace stills") no longer owns that file
-        if not _skip_grab:
-            _new_names = {os.path.basename(p) for p in all_exported_files}
-            for _cf in _carried_frames:
-                if metadata_by_frame[_cf].get("exported_filename") in _new_names:
-                    metadata_by_frame[_cf]["exported_filename"] = None
-        metadata_json_path = os.path.join(
-            output_path,
-            f".{timeline.GetName()}_stills_metadata.json".replace(" ", "_")
-        )
-        with open(metadata_json_path, "w", encoding="utf-8") as jf:
-            json.dump(metadata_json, jf, indent=4)
+        _new_files = set() if _skip_grab else set(all_exported_files)
+        for _dir in _still_folders:
+            _entries = dict(_carried[_dir])
+            # A kept entry whose still was just overwritten ("replace stills") no longer owns that file
+            for _cf, _cb in _entries.items():
+                if _cb.get("exported_filename") and os.path.join(_dir, _cb["exported_filename"]) in _new_files:
+                    _cb["exported_filename"] = None
+            _entries.update({k: v for k, v in metadata_by_frame.items() if _frame_folder.get(k) == _dir})
+            os.makedirs(_dir, exist_ok=True)
+            with open(os.path.join(_dir, _json_name), "w", encoding="utf-8") as jf:
+                json.dump({**metadata_json, "markers_metadata": _entries}, jf, indent=4)
     except Exception as e:
         print(f"Could not write metadata JSON: {e}")
 
@@ -3667,12 +3896,10 @@ if grab_stills and output_path:
                 "metadata":        mpi.GetMetadata() if mpi else {},
                 "clip_properties": clip_props,
             })
-        clips_json_path = os.path.join(
-            output_path,
-            f".{timeline.GetName()}_clips.json".replace(" ", "_")
-        )
-        with open(clips_json_path, "w", encoding="utf-8") as jf:
-            json.dump({"timeline": timeline.GetName(), "clips": clips_data}, jf, indent=4)
+        for _dir in _still_folders:  # in each still folder, so that any of them can be opened alone
+            clips_json_path = os.path.join(_dir, f".{timeline.GetName()}_clips.json".replace(" ", "_"))
+            with open(clips_json_path, "w", encoding="utf-8") as jf:
+                json.dump({"timeline": timeline.GetName(), "clips": clips_data}, jf, indent=4)
     except Exception as e:
         print(f"Could not write clips JSON: {e}")
 
@@ -3725,7 +3952,15 @@ if grab_stills and settings.get("export", False) and settings.get("open_destinat
 if initial_state:
     restore_page(initial_state)
 
+if _grab_times:
+    print(f"[dupe_check] {len(_grab_times)} stills grabbed and checked in {sum(_grab_times):.1f}s "
+          f"(average {sum(_grab_times) / len(_grab_times):.2f}s, longest {max(_grab_times):.2f}s)")
+
 if _possible_dupes:
-    show_alert("Possible duplicate stills (identical to the previous marker after 3 retries):\n\n"
-               + "\n".join(_possible_dupes)
+    _shown = _possible_dupes[:15]
+    if len(_possible_dupes) > len(_shown):
+        print("[dupe_check] all possible duplicates: " + ", ".join(_possible_dupes))
+        _shown.append(f"… and {len(_possible_dupes) - len(_shown)} more (full list in the console)")
+    show_alert("Possible duplicate stills (identical to the previous marker after 2 retries):\n\n"
+               + "\n".join(_shown)
                + "\n\nCheck these markers by hand.")
