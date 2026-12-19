@@ -108,7 +108,7 @@ use_active_gallery_album        # utilise l'album gallery actif au lieu de crée
 ### skip_grab + relink JSON
 - Quand `skip_grab=True`, aucun still n'est grabé, mais les métadonnées sont collectées pour chaque frame de marker.
 - Le relink cherche les stills existants dans `output_path` par nom : d'abord via le template `still_naming` (burnin web settings), puis via le label `rename_with_meta`.
-- `exported_filename` dans le JSON est peuplé si un fichier correspondant est trouvé.
+- `exported_filename` dans le JSON est peuplé si un fichier correspondant est trouvé. Le nom déjà enregistré pour ce marqueur est conservé si la still est encore sur le disque : relancer en skip_grab ajoute donc `marker_color` à un ancien export sans casser les liens.
 
 ### still_naming template
 - Défini dans `burnin_web_settings.json` (clé `"still_naming"`).
@@ -146,7 +146,8 @@ use_active_gallery_album        # utilise l'album gallery actif au lieu de crée
 - `rename_timeline_markers` : stratégie delete-by-color + re-add pour contourner l'absence de `DeleteMarkerAtFrameNum` dans certaines versions de Resolve.
 
 ### JSON output
-- `.{timeline_name}_stills_metadata.json` — métadonnées par frame : clip, scene/shot/take, TC source, `exported_filename`
+- `.{timeline_name}_stills_metadata.json` — métadonnées par frame : clip, scene/shot/take, TC source, `exported_filename`, `marker_color` (couleur Resolve : Blue, Red…)
+- Exporter une seule couleur conserve dans ce JSON les entrées des autres couleurs déjà exportées (`carry_over_entries()`) ; « Any » sans In/Out réécrit tout
 - `.{timeline_name}_clips.json` — liste des clips de la première piste vidéo
 - Fichiers préfixés `.` (masqués sur macOS).
 

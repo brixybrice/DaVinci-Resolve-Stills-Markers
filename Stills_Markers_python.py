@@ -1895,6 +1895,31 @@ def extract_fields_at_playhead(timeline):
 
 
 # ---------------------------------------------------------------------------
+# Partial exports: keep the rest of the previous metadata JSON
+def carry_over_entries(existing, markers_by_frame, selected_color, keep_all=False):
+    """
+    Entries of a previous metadata JSON to keep when only part of the markers is exported.
+    existing         : {str(abs_frame): meta_block} from the previous JSON
+    markers_by_frame : {abs_frame: marker} currently in the timeline / on its clips
+    selected_color   : color being exported, or "Any"
+    keep_all         : In/Out update mode, keep every entry
+
+    Single color: entries of the other colors are kept, so exporting Blue then Red into the same
+    folder does not lose the Blue list. "marker_color" is refreshed from the current markers.
+    """
+    kept = {}
+    for key, block in (existing or {}).items():
+        marker = markers_by_frame.get(int(key))
+        if not keep_all:
+            if selected_color == "Any" or not marker or marker.get("color") == selected_color:
+                continue
+        if marker and marker.get("color"):
+            block["marker_color"] = marker["color"]
+        kept[key] = block
+    return kept
+
+
+# ---------------------------------------------------------------------------
 # NEW: Collect all available metadata and clip properties at playhead
 def collect_full_metadata_at_playhead(timeline, timeline_abs_frame, frame_rate, drop_frame,
                                       item=None, timeline_tc=None):
@@ -2934,8 +2959,9 @@ if grab_stills:
         print(f"OGC/NR: orientation={_frameline_orientation}, "
               f"preset={_ogc_preset} ({_ogc_nw}x{_ogc_nh}), safety={_ogc_safety}%")
 
-    # --- Pre-load existing JSON when In/Out restricted (merge instead of overwrite) ---
-    if settings.get("restrict_to_in_out", False) and output_path and os.path.isdir(output_path):
+    # --- Pre-load existing JSON: partial exports (In/Out, single color) merge instead of overwrite ---
+    _existing_entries = {}
+    if output_path and os.path.isdir(output_path):
         _existing_json_path = os.path.join(
             output_path,
             f".{timeline.GetName()}_stills_metadata.json".replace(" ", "_")
@@ -2944,11 +2970,18 @@ if grab_stills:
             try:
                 with open(_existing_json_path, "r", encoding="utf-8") as _ejf:
                     _existing_json = json.load(_ejf)
-                for _k, _v in (_existing_json.get("markers_metadata") or {}).items():
-                    metadata_by_frame[_k] = _v
-                print(f"[in_out] Merged {len(metadata_by_frame)} existing entries from JSON")
+                _existing_entries = _existing_json.get("markers_metadata") or {}
+                _all_markers = {**clip_markers, **markers}
+                metadata_by_frame.update(carry_over_entries(
+                    _existing_entries,
+                    {timeline_start + _f: _m for _f, _m in _all_markers.items()},
+                    settings.get("markers", "Any"),
+                    keep_all=settings.get("restrict_to_in_out", False),
+                ))
+                print(f"[json] Kept {len(metadata_by_frame)} existing entries from JSON")
             except Exception as _e:
-                print(f"[in_out] Could not load existing JSON: {_e}")
+                print(f"[json] Could not load existing JSON: {_e}")
+    _carried_frames = set(metadata_by_frame)
 
     # Skip-grab: build clip-map once — marker→clip lookup without any timeline navigation
     _clip_ranges = None
@@ -3011,7 +3044,9 @@ if grab_stills:
         _prev_filename = metadata_by_frame.get(str(marker_offset_frame), {}).get("exported_filename") \
             if settings.get("restrict_to_in_out", False) else None
         meta_block["exported_filename"] = _prev_filename
+        meta_block["marker_color"] = marker.get("color", "")
         metadata_by_frame[str(marker_offset_frame)] = meta_block
+        _carried_frames.discard(str(marker_offset_frame))
 
         # When skip_grab is active, build expected filename (no file existence required — offline-safe)
         if _skip_grab:
@@ -3046,6 +3081,14 @@ if grab_stills:
                 _sk_cn  = os.path.splitext(str(meta_block.get("clip_name", "")).strip())[0]
                 _sk_fr  = str(meta_block.get("timeline_frame", ""))
                 _sk_stem = f"{_sk_cn}_{_sk_fr}".strip("_") or None
+            # A still already recorded for this marker and present on disk beats the expected name
+            # (the expected name is the same for every marker of a clip, without the _1, _2… suffix)
+            _sk_prev = _existing_entries.get(str(marker_offset_frame)) or {}
+            _sk_prev_name = _sk_prev.get("exported_filename")
+            if _sk_prev_name and _sk_prev.get("clip_name") == meta_block.get("clip_name") \
+                    and output_path and os.path.isfile(os.path.join(output_path, _sk_prev_name)):
+                _sk_stem, _sk_dot_ext = os.path.splitext(_sk_prev_name)
+                _sk_ext = _sk_dot_ext.lstrip(".")
             # Write expected filename unconditionally — file existence check only for all_exported_files
             if _sk_stem:
                 _sk_filename = _sk_stem + "." + _sk_ext
@@ -3500,6 +3543,12 @@ if settings.get("export_edl_markers", False) and _edl_markers is not None and _e
 # --- WRITE FULL METADATA JSON (post-grab, complete data) ---
 if grab_stills and output_path:
     try:
+        # A kept entry whose still was just overwritten ("replace stills") no longer owns that file
+        if not _skip_grab:
+            _new_names = {os.path.basename(p) for p in all_exported_files}
+            for _cf in _carried_frames:
+                if metadata_by_frame[_cf].get("exported_filename") in _new_names:
+                    metadata_by_frame[_cf]["exported_filename"] = None
         metadata_json_path = os.path.join(
             output_path,
             f".{timeline.GetName()}_stills_metadata.json".replace(" ", "_")
